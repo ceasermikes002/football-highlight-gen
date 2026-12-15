@@ -1,0 +1,19 @@
+[project]
+name = "football-highlight-benchmark"
+version = "0.1.0"
+description = "M2 Pro benchmark harness for amateur football video decoding, player/ball tracking, and action spotting."
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "av>=13.0.0",
+    "coremltools>=8.0",
+    "google-genai>=2.25.0",
+    "lapx>=0.5.9",
+    "numpy>=1.26,<2.3",
+    "opencv-python-headless>=4.10.0",
+    "psutil>=6.0.0",
+    "pydantic>=2.10.0",
+    "ultralytics>=8.3.0",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,24 @@
+# Local video samples and generated benchmark outputs
+samples/
+outputs/
+docs/
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.ruff_cache/
+
+# Model weights & Core ML packages
+*.pt
+*.onnx
+*.mlpackage/
+*.mlmodel
+
+# Secrets & local env
+.env
+.env.*
+
+# macOS
+.DS_Store
