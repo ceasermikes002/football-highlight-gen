@@ -20,5 +20,14 @@ __pycache__/
 .env
 .env.*
 
+# Node / Vite / React
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Tauri
+target/
+backend/gen/
+
 # macOS
 .DS_Store
