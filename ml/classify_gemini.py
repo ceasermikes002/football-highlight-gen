@@ -121,21 +121,20 @@ class VerifiedClipResult:
     elapsed_sec: float
 
 
-def compress_clip_for_upload(clip_path: Path, max_mb: float = 12.0, target_width: int = 854) -> bytes:
-    """Return compact H.264 MP4 bytes suitable for fast inline Gemini video understanding.
-
-    Our OpenCV ``mp4v`` debug clips can be ~8-15 MB; re-encoding to H.264 480p (``854x480``) at
-    15 FPS shrinks a 15-second clip to ~1.0-1.8 MB with sharper visual clarity and <0.5s upload.
-    """
-    raw = clip_path.read_bytes()
-    if len(raw) <= 2_500_000:
-        return raw
-
+def compress_clip_for_upload(
+    clip_path: Path,
+    max_mb: float = 12.0,
+    target_width: int = 854,
+    target_fps: int = 10,
+) -> bytes:
+    """Return compact H.264 480p MP4 bytes (~0.7-1.1 MB per 15s clip) for crisp, fast upload."""
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tmp:
         with av.open(str(clip_path)) as in_c, av.open(tmp.name, mode="w", format="mp4") as out_c:
             in_stream = in_c.streams.video[0]
             in_stream.codec_context.thread_type = "AUTO"
-            fps = in_stream.average_rate or 15
+            src_fps = float(in_stream.average_rate) if in_stream.average_rate else 15.0
+            step = max(1, int(round(src_fps / target_fps)))
+            eff_fps = max(1, int(round(src_fps / step)))
 
             orig_w, orig_h = in_stream.codec_context.width, in_stream.codec_context.height
             out_w = min(orig_w, target_width)
@@ -143,14 +142,17 @@ def compress_clip_for_upload(clip_path: Path, max_mb: float = 12.0, target_width
             out_h = int(round(orig_h * (out_w / orig_w)))
             out_h -= out_h % 2
 
-            out_stream = out_c.add_stream("libx264", rate=fps)
-            out_stream.width = out_w
-            out_stream.height = out_h
-            out_stream.pix_fmt = "yuv420p"
-            out_stream.options = {"crf": "26", "preset": "veryfast"}
+            out_stream = out_c.add_stream("libx264", rate=eff_fps)
+            out_stream.codec_context.width = out_w
+            out_stream.codec_context.height = out_h
+            out_stream.codec_context.pix_fmt = "yuv420p"
+            out_stream.codec_context.options = {"crf": "28", "preset": "veryfast"}
 
-            for frame in in_c.decode(in_stream):
+            for idx, frame in enumerate(in_c.decode(in_stream)):
+                if idx % step != 0:
+                    continue
                 resized = frame.reformat(width=out_w, height=out_h, format="yuv420p")
+                resized.pts = None
                 for packet in out_stream.encode(resized):
                     out_c.mux(packet)
             for packet in out_stream.encode():
@@ -159,7 +161,7 @@ def compress_clip_for_upload(clip_path: Path, max_mb: float = 12.0, target_width
         compressed = Path(tmp.name).read_bytes()
         if len(compressed) <= max_mb * 1_000_000:
             return compressed
-    return raw
+    return clip_path.read_bytes()
 
 
 def apply_anti_hallucination_guardrails(parsed: ClipAnalysis) -> tuple[str, list[str], bool, bool, list[str]]:
@@ -219,20 +221,34 @@ def classify_clip_with_gemini(
         "Focus strictly on what the MAGENTA-boxed player actually does and verify every claim with clip timestamps."
     )
 
-    interaction = client.interactions.create(
-        model=model,
-        system_instruction=SYSTEM_PROMPT,
-        input=[
-            {"type": "text", "text": user_prompt},
-            {"type": "video", "data": b64_video, "mime_type": "video/mp4"},
-        ],
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": ClipAnalysis.model_json_schema(),
-        },
-        store=False,
-    )
+    interaction = None
+    for attempt in range(1, 5):
+        try:
+            interaction = client.interactions.create(
+                model=model,
+                system_instruction=SYSTEM_PROMPT,
+                generation_config={"thinking_level": "low", "temperature": 0.0},
+                input=[
+                    {"type": "text", "text": user_prompt},
+                    {"type": "video", "data": b64_video, "mime_type": "video/mp4"},
+                ],
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": ClipAnalysis.model_json_schema(),
+                },
+                store=False,
+            )
+            break
+        except Exception as exc:
+            err_s = str(exc)
+            retryable = any(code in err_s for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "timeout", "Timeout"))
+            if not retryable or attempt >= 4:
+                raise
+            wait_s = 3 * attempt
+            print(f"  [{clip_path.stem}] transient API error (attempt {attempt}/4), retrying in {wait_s}s ...", flush=True)
+            time.sleep(wait_s)
+    assert interaction is not None
 
     parsed = ClipAnalysis.model_validate_json(interaction.output_text or "{}")
     primary, secondary, is_highlight, needs_review, triggered = apply_anti_hallucination_guardrails(parsed)
@@ -298,9 +314,10 @@ def main() -> None:
     if not clip_paths:
         raise SystemExit("No .mp4 clips found to classify.")
 
-    client = genai.Client()
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options={"timeout": 120_000})
     t_all = time.perf_counter()
     results_by_path: dict[str, dict[str, Any]] = {}
+    args.out.parent.mkdir(parents=True, exist_ok=True)
 
     with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
         futures = {pool.submit(classify_clip_with_gemini, client, cp, args.model): cp for cp in clip_paths}
@@ -313,6 +330,9 @@ def main() -> None:
                 f"conf={res.confidence:.2f}, {res.elapsed_sec:.1f}s, {res.clip_size_mb}MB) — {res.factual_play_by_play}",
                 flush=True,
             )
+            # Checkpoint incrementally so completed clips are never lost on a network stall.
+            partial = [results_by_path[str(p)] for p in clip_paths if str(p) in results_by_path]
+            args.out.write_text(json.dumps({"model": args.model, "results": partial}, indent=2))
 
     ordered = [results_by_path[str(cp)] for cp in clip_paths]
     total_sec = time.perf_counter() - t_all

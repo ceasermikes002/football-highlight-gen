@@ -1,21 +1,22 @@
-"""Tracklet-level player Re-ID using DINOv2-Small spatial part pooling, zone color, and GMC linking.
+"""Tracklet-level player Re-ID with multi-segment kit support and strict lookalike/crossing rejection.
 
-Key design choices that prevent lookalike swaps (e.g. two players in white long sleeves + black
-shorts) when the target leaves the frame:
-  1. Camera-motion-compensated tracklet linking eliminates 1-frame teleports across the pitch.
-  2. DINOv2-Small patch tokens (16x8 grid on 224x112 crops) are pooled into 4 anatomical parts
-     (head, torso, shorts/legs, socks/boots) in a single forward pass—so a shared shirt color does
-     not drown out differences in skin tone, socks, boots, or logos.
-  3. True lookalike hard negatives (matching BOTH shirt and shorts) automatically re-weight the
-     4 anatomical parts toward the zones that actually separate target from lookalike.
-  4. Tracklet-level median scoring with strict positive-vs-lookalike margin rejects lookalike
-     tracklets even when the target player is completely off-screen.
+Upgrades over v1:
+  1. Multi-segment kit/bib change support (``KitSegment``): handles amateur sessions where a player
+     puts on/removes a bib or swaps kits mid-recording while reusing a single Pass-1 tracklet cache.
+  2. Tighter Person Re-ID against lookalikes & crossings:
+     - Checks BOTH torso AND shorts/legs luminance (rejects white-shorts / wrong-bottoms immediately).
+     - Compares against per-prototype closest negative (never blurs 15 unrelated negative players into
+       a single diluted centroid, which previously let lookalikes beat the averaged negative!).
+     - Explicit ``"Not me"`` clicks act as hard negative prototypes with a direct DINOv2 veto.
+     - Per-frame occlusion/crossing filter prevents crossing teammates (e.g. neon bibs stepping in
+       front of the target) from triggering false involvement windows.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import cv2
 import lap
@@ -24,14 +25,12 @@ import torch
 from torchvision import transforms
 
 ZONE_NAMES = ("head", "torso", "shorts", "footwear")
-# Vertical (y_start, y_end) fractions for each anatomical strip of a person bounding box.
 ZONE_BOUNDS: tuple[tuple[float, float], ...] = (
     (0.03, 0.19),  # head / hair / skin
     (0.19, 0.50),  # shirt / bib
     (0.50, 0.78),  # shorts / legs
     (0.78, 0.98),  # socks / boots
 )
-# Matching row slices in the 16x8 DINOv2-Small patch grid (224x112 input, patch size 14).
 DINO_PART_ROWS: tuple[tuple[int, int], ...] = (
     (0, 3),    # head
     (3, 8),    # torso
@@ -63,6 +62,17 @@ class PersonBox:
     @property
     def cy(self) -> float:
         return (self.y1 + self.y2) / 2.0
+
+
+@dataclass
+class KitSegment:
+    """Time-bounded player appearance definition supporting mid-match kit or bib swaps."""
+
+    segment_id: str
+    start_sec: float
+    end_sec: float
+    positive_clicks: list[tuple[float, tuple[int, int, int, int]]]
+    negative_clicks: list[tuple[float, tuple[int, int, int, int]]] = field(default_factory=list)
 
 
 def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -121,16 +131,40 @@ def extract_zone_colors(bgr_crop: np.ndarray) -> np.ndarray:
     return out
 
 
-class DinoV2ReIDEncoder:
-    """Spatial part-pooled DINOv2-Small (ViT-S/14) encoder for fine-grained player Re-ID.
+def _strip_median_luma(bgr_crop: np.ndarray, y_start: float, y_end: float) -> float:
+    """Median grayscale luminance (0-255) of the inner 40% of a vertical body strip."""
+    h, w = bgr_crop.shape[:2]
+    if h < 16 or w < 8:
+        return 128.0
+    ya, yb = int(h * y_start), max(int(h * y_start) + 2, int(h * y_end))
+    xa, xb = int(w * 0.30), max(int(w * 0.30) + 2, int(w * 0.70))
+    gray = cv2.cvtColor(bgr_crop[ya:yb, xa:xb], cv2.COLOR_BGR2GRAY)
+    return float(np.median(gray))
 
-    Returns both global CLS embeddings ``(N, 384)`` and 4 anatomical part embeddings ``(N, 4, 384)``
-    from a single forward pass on 224x112 person crops.
-    """
+
+def _head_median_luma(bgr_crop: np.ndarray) -> float:
+    return _strip_median_luma(bgr_crop, 0.03, 0.18)
+
+
+def _torso_median_luma(bgr_crop: np.ndarray) -> float:
+    return _strip_median_luma(bgr_crop, 0.22, 0.48)
+
+
+def _shorts_median_luma(bgr_crop: np.ndarray) -> float:
+    return _strip_median_luma(bgr_crop, 0.52, 0.74)
+
+
+class DinoV2ReIDEncoder:
+    """Spatial part-pooled DINOv2-Small (ViT-S/14) encoder for fine-grained player Re-ID."""
 
     def __init__(self, device: str = "mps") -> None:
         self.device = torch.device(device if (device == "mps" and torch.backends.mps.is_available()) else "cpu")
-        self.model = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", verbose=False)
+        # Prefer the local Torch Hub cache when already downloaded so Stage 1 runs 100% offline.
+        hub_dir = Path(torch.hub.get_dir()) / "facebookresearch_dinov2_main"
+        if hub_dir.is_dir():
+            self.model = torch.hub.load(str(hub_dir), "dinov2_vits14", source="local", verbose=False)
+        else:
+            self.model = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", verbose=False)
         self.model.eval().to(self.device)
         self.tf = transforms.Compose(
             [
@@ -159,7 +193,6 @@ class DinoV2ReIDEncoder:
             cls_tok /= np.maximum(np.linalg.norm(cls_tok, axis=1, keepdims=True), 1e-6)
             cls_list.append(cls_tok)
 
-            # Reshape 128 patch tokens -> (B, 16 rows, 8 cols, 384); use inner cols 1:7 to ignore turf edges.
             patch_grid = out["x_norm_patchtokens"].reshape(len(chunk), 16, 8, 384)[:, :, 1:7, :]
             b_parts = np.zeros((len(chunk), 4, 384), dtype=np.float32)
             for pi, (r0, r1) in enumerate(DINO_PART_ROWS):
@@ -171,28 +204,20 @@ class DinoV2ReIDEncoder:
         return np.concatenate(cls_list, axis=0), np.concatenate(parts_list, axis=0)
 
 
-def _torso_median_luma(bgr_crop: np.ndarray) -> float:
-    """Median luminance (0-255) of the inner 40% of the torso strip (rejects black jackets vs white shirts)."""
-    h, w = bgr_crop.shape[:2]
-    if h < 16 or w < 8:
-        return 128.0
-    ya, yb = int(h * 0.22), max(int(h * 0.22) + 2, int(h * 0.48))
-    xa, xb = int(w * 0.30), max(int(w * 0.30) + 2, int(w * 0.70))
-    gray = cv2.cvtColor(bgr_crop[ya:yb, xa:xb], cv2.COLOR_BGR2GRAY)
-    return float(np.median(gray))
-
-
 @dataclass
 class EnrolledTarget:
-    pos_cls: np.ndarray        # (P, 384)
-    pos_parts: np.ndarray      # (P, 4, 384)
-    pos_zones: np.ndarray      # (P, 4, 28)
-    pos_torso_luma: float      # median grayscale brightness of target's torso
-    neg_cls: np.ndarray        # (M, 384)
-    neg_parts: np.ndarray      # (M, 4, 384)
-    neg_zones: np.ndarray      # (M, 4, 28)
-    part_weights: np.ndarray   # (4,) summing to 1.0
+    pos_cls: np.ndarray          # (P, 384)
+    pos_parts: np.ndarray        # (P, 4, 384)
+    pos_zones: np.ndarray        # (P, 4, 28)
+    pos_head_luma: float
+    pos_torso_luma: float
+    pos_shorts_luma: float
+    neg_cls: np.ndarray          # (M, 384)
+    neg_parts: np.ndarray        # (M, 4, 384)
+    neg_zones: np.ndarray        # (M, 4, 28)
+    part_weights: np.ndarray     # (4,) summing to 1.0
     lookalike_indices: list[int]
+    explicit_neg_indices: list[int]
 
 
 def _l2_mean(vecs: np.ndarray) -> np.ndarray:
@@ -207,7 +232,7 @@ def build_enrolled_target(
     encoder: DinoV2ReIDEncoder,
     explicit_neg_crops: list[np.ndarray] | None = None,
 ) -> EnrolledTarget:
-    """Enroll target + auto-mined negatives + optional explicit 'Not me' lookalike clicks."""
+    """Enroll target + auto-mined negatives + explicit 'Not me' lookalike prototypes."""
     pos_cls, pos_parts = encoder.encode_parts(pos_crops)
     pos_zones = np.stack([extract_zone_colors(c) for c in pos_crops], axis=0)
 
@@ -224,7 +249,7 @@ def build_enrolled_target(
         neg_parts = np.zeros((0, 4, 384), dtype=np.float32)
         neg_zones = np.zeros((0, 4, 28), dtype=np.float32)
 
-    # A true lookalike matches BOTH shirt and shorts, OR was explicitly marked "Not me" by the user.
+    explicit_neg_indices = list(range(explicit_start, len(all_neg_crops)))
     lookalike_indices: list[int] = []
     if len(neg_zones) > 0:
         pos_torso_mean = _l2_mean(pos_zones[:, 1, :])
@@ -238,7 +263,6 @@ def build_enrolled_target(
         ]
 
     if lookalike_indices:
-        # Measure per-part DINOv2 + color separation specifically against true same-kit lookalikes.
         la_parts = neg_parts[lookalike_indices]
         la_zones = neg_zones[lookalike_indices]
         sep = np.zeros(4, dtype=np.float32)
@@ -248,8 +272,7 @@ def build_enrolled_target(
             d_sim = float((la_parts[:, z, :] @ pos_pz).mean())
             c_sim = float((la_zones[:, z, :] @ pos_cz).mean())
             sep[z] = max(0.08, 1.0 - (0.6 * d_sim + 0.4 * c_sim))
-        # Prioritize head/skin, legs/shorts, and footwear/socks when shirt is shared.
-        sep *= np.array([1.3, 0.55, 1.0, 1.6], dtype=np.float32)
+        sep *= np.array([1.4, 0.50, 0.95, 1.55], dtype=np.float32)
         part_weights = sep / float(sep.sum())
     else:
         part_weights = np.array([0.20, 0.35, 0.25, 0.20], dtype=np.float32)
@@ -258,28 +281,48 @@ def build_enrolled_target(
         pos_cls=pos_cls,
         pos_parts=pos_parts,
         pos_zones=pos_zones,
+        pos_head_luma=float(np.median([_head_median_luma(c) for c in pos_crops])),
         pos_torso_luma=float(np.median([_torso_median_luma(c) for c in pos_crops])),
+        pos_shorts_luma=float(np.median([_shorts_median_luma(c) for c in pos_crops])),
         neg_cls=neg_cls,
         neg_parts=neg_parts,
         neg_zones=neg_zones,
         part_weights=part_weights,
         lookalike_indices=lookalike_indices,
+        explicit_neg_indices=explicit_neg_indices,
     )
+
+
+def encode_crop_jpeg(bgr_crop: np.ndarray, quality: int = 85) -> bytes:
+    """Compress a 112x224 BGR crop to compact JPEG bytes (~3.5 KB vs 75 KB raw) for cache storage."""
+    ok, buf = cv2.imencode(".jpg", bgr_crop, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        return bgr_crop.tobytes()
+    return buf.tobytes()
+
+
+def decode_crop(sample_crop: np.ndarray | bytes) -> np.ndarray:
+    """Decode a cached tracklet crop whether stored as JPEG bytes or legacy raw BGR ndarray."""
+    if isinstance(sample_crop, (bytes, bytearray, memoryview)):
+        arr = np.frombuffer(sample_crop, dtype=np.uint8)
+        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if decoded is not None:
+            return decoded
+    return sample_crop  # type: ignore[return-value]
 
 
 @dataclass
 class Tracklet:
     track_id: int
     observations: list[tuple[int, PersonBox]] = field(default_factory=list)
-    # Unoccluded cropped samples: list of (frame_idx, resized_bgr_crop_112x224, zone_colors_4x28)
-    samples: list[tuple[int, np.ndarray, np.ndarray]] = field(default_factory=list)
+    samples: list[tuple[int, np.ndarray | bytes, np.ndarray]] = field(default_factory=list)
     last_frame: int = -1
     last_box: PersonBox | None = None
     ema_torso: np.ndarray | None = None
 
 
 class TrackletLinker:
-    """Camera-motion-compensated player tracklet linker."""
+    """Camera-motion-compensated player tracklet linker with crossing-aware color gating."""
 
     def __init__(self, max_lost: int = 5, max_samples_per_track: int = 12) -> None:
         self.max_lost = max_lost
@@ -359,7 +402,7 @@ class TrackletLinker:
 
                     if cdist_norm > (0.85 * min(dt, 3)) and iou < 0.12:
                         continue
-                    if torso_sim < 0.52:
+                    if torso_sim < 0.56:
                         continue
 
                     cost[ti, di] = (1.0 - iou) * 0.55 + min(cdist_norm, 2.0) * 0.30 + (1.0 - torso_sim) * 0.15
@@ -402,11 +445,12 @@ class TrackletLinker:
 
         if is_clean and (not tr.samples or (frame_idx - tr.samples[-1][0]) >= 4):
             resized = cv2.resize(crop, (112, 224))
+            encoded = encode_crop_jpeg(resized)
             if len(tr.samples) < self.max_samples_per_track:
-                tr.samples.append((frame_idx, resized, zones))
+                tr.samples.append((frame_idx, encoded, zones))
             else:
                 replace_idx = len(tr.observations) % self.max_samples_per_track
-                tr.samples[replace_idx] = (frame_idx, resized, zones)
+                tr.samples[replace_idx] = (frame_idx, encoded, zones)
 
     def finalize(self) -> list[Tracklet]:
         all_tracks = self.finished + list(self.active.values())
@@ -429,13 +473,75 @@ class TrackletDecision:
     track_margin: float
     accepted: bool
     reason: str
+    segment_id: str = "default"
     rep_crop: np.ndarray | None = None
 
 
-def _frame_overlap(a: Tracklet, b: Tracklet) -> int:
-    frames_a = {f for f, _ in a.observations}
-    frames_b = {f for f, _ in b.observations}
-    return len(frames_a & frames_b)
+def slice_tracklets_to_time_range(
+    tracklets: list[Tracklet],
+    timestamps: list[float],
+    start_sec: float,
+    end_sec: float,
+) -> list[Tracklet]:
+    """Return copies of tracklets clipped cleanly to ``[start_sec, end_sec]`` for multi-segment Re-ID."""
+    sliced: list[Tracklet] = []
+    n = len(timestamps)
+    for tr in tracklets:
+        obs = [
+            (fidx, pbox)
+            for fidx, pbox in tr.observations
+            if 0 <= fidx < n and start_sec <= timestamps[fidx] <= end_sec
+        ]
+        if len(obs) < 3:
+            continue
+        samples = [
+            s for s in tr.samples if 0 <= s[0] < n and start_sec <= timestamps[s[0]] <= end_sec
+        ]
+        if not samples:
+            continue
+        sliced.append(
+            Tracklet(
+                track_id=tr.track_id,
+                observations=obs,
+                samples=samples,
+                last_frame=obs[-1][0],
+                last_box=obs[-1][1],
+                ema_torso=tr.ema_torso,
+            )
+        )
+    return sliced
+
+
+def _distinct_cooccur_overlap(a: Tracklet, b: Tracklet) -> int:
+    """Count overlapping frames where ``a`` and ``b`` are clearly two separate people on the pitch.
+
+    Prevents a duplicate YOLO detection or short tracklet split of the target himself from
+    being mined into the negative lookalike gallery.
+    """
+    map_a = dict(a.observations)
+    count = 0
+    for fidx, pb in b.observations:
+        pa = map_a.get(fidx)
+        if pa is None:
+            continue
+        if box_iou((pa.x1, pa.y1, pa.x2, pa.y2), (pb.x1, pb.y1, pb.x2, pb.y2)) > 0.05:
+            continue
+        if abs(pa.cx - pb.cx) < 0.9 * max(pa.w, pb.w) and abs(pa.cy - pb.cy) < 0.5 * max(pa.h, pb.h):
+            continue
+        count += 1
+    return count
+
+
+def _weighted_part_sim_matrix(
+    tr_parts: np.ndarray,
+    gallery_parts: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Compute weighted 4-part cosine similarity of one tracklet ``(4, D)`` against ``(G, 4, D)``."""
+    sims = np.zeros(len(gallery_parts), dtype=np.float32)
+    for z in range(4):
+        sims += float(weights[z]) * (gallery_parts[:, z, :] @ tr_parts[z])
+    return sims
 
 
 def score_and_select_target_tracklets(
@@ -445,57 +551,132 @@ def score_and_select_target_tracklets(
     total_frames: int,
     timestamps: list[float] | None = None,
     enroll_clicks: list[tuple[float, tuple[int, int, int, int]]] | None = None,
+    segment_id: str = "default",
+    not_me_clicks: list[tuple[float, tuple[int, int, int, int]]] | None = None,
+    debug_stats: dict[str, object] | None = None,
 ) -> tuple[list[PersonBox | None], list[float], list[TrackletDecision]]:
-    """Score each kit-matched tracklet using part-pooled DINOv2 + verified co-occurrence mining.
+    """Score kit-matched tracklets using strict per-prototype negative contrast and dual-strip gating.
 
-    Three-stage identity resolution:
-      1. Coarse kit + median torso luminance gate (eliminates neon bibs & black jackets).
-      2. Ground-truth anchor identification: match the user's exact enrollment clicks to their
-         corresponding Pass-1 tracklets (100% guaranteed true target, zero risk of a lookalike
-         becoming an anchor and contaminating the negative gallery). Harvest any *other*
-         kit-matched tracklets co-occurring with those verified target tracklets as pure
-         multi-angle lookalike negatives.
-      3. Score every kit-matched tracklet using balanced top-k / centroid similarity across
-         4 spatial DINOv2 parts + 4 grass-masked color zones, then enforce mutual exclusion.
+    Key tightening improvements over v1:
+      1. Dual luminance gate: checks BOTH torso AND shorts/legs brightness (eliminates white-shorts
+         false positives like T#4522 immediately).
+      2. Per-prototype closest-negative contrast (instead of averaging all negative players into one
+         diluted centroid, which previously lowered ``la`` and let bald-head lookalikes sneak through).
+      3. Direct explicit ``"Not me"`` veto: any tracklet closer to a user-marked ``"Not me"`` player
+         than to the target on DINOv2 parts (or on the head+footwear identity zones) is hard-rejected.
+      4. Head-part consistency guard: rejects tracklets whose head/hair/skin embedding matches a
+         lookalike far better than the enrolled target (kills bald vs. dreadlocks swaps cleanly).
     """
     pos_torso_mean = _l2_mean(enrolled.pos_zones[:, 1, :])
     pos_shorts_mean = _l2_mean(enrolled.pos_zones[:, 2, :])
 
-    other_indices = [i for i in range(len(enrolled.neg_zones)) if i not in enrolled.lookalike_indices]
+    # Any negative wearing a similar torso color (even with different shorts — e.g. same-team
+    # neon bib teammates!) MUST stay out of `other_torsos` so teammates never blacklist the
+    # target's own team bib/shirt in Stage 1.
+    other_indices = [
+        i
+        for i in range(len(enrolled.neg_zones))
+        if i not in enrolled.lookalike_indices
+        and float(enrolled.neg_zones[i, 1, :] @ pos_torso_mean) < 0.72
+    ]
     other_torsos = enrolled.neg_zones[other_indices, 1, :] if other_indices else np.zeros((0, 28), dtype=np.float32)
 
-    # Stage 1: Coarse kit + torso luminance gate, then extract 4-part DINOv2 features once.
+    # Pre-match user click anchors (both "This is me" and "Not me") BEFORE coarse gating so
+    # clicked tracklets are never dropped by lighting shifts and feed full-tracklet prototypes.
+    def _match_click_track_ids(
+        clicks_list: list[tuple[float, tuple[int, int, int, int]]] | None,
+    ) -> set[int]:
+        matched: set[int] = set()
+        if not timestamps or not clicks_list:
+            return matched
+        ts_arr = np.array(timestamps, dtype=np.float64)
+        if len(ts_arr) == 0:
+            return matched
+        for click_t, click_box in clicks_list:
+            nearest_f = int(np.argmin(np.abs(ts_arr - click_t)))
+            if abs(float(ts_arr[nearest_f]) - click_t) > 0.35:
+                continue
+            best_tid: int | None = None
+            best_iou = 0.40
+            for tr in tracklets:
+                for fidx, pbox in tr.observations:
+                    if abs(fidx - nearest_f) <= 2:
+                        iou = box_iou((pbox.x1, pbox.y1, pbox.x2, pbox.y2), click_box)
+                        if iou > best_iou:
+                            best_iou = iou
+                            best_tid = tr.track_id
+            if best_tid is not None:
+                matched.add(best_tid)
+        return matched
+
+    anchor_track_ids = _match_click_track_ids(enroll_clicks)
+    explicit_neg_track_ids = _match_click_track_ids(not_me_clicks) - anchor_track_ids
+
+    # Stage 1: Coarse kit + torso/shorts luminance gate, then extract 4-part DINOv2 once.
+    # Note: Do NOT gate on raw head-strip luminance because the top strip [0.03:0.18] includes
+    # bright background walls/sky vs. dark trees, swinging by >100 luma on the exact same player.
     candidates: list[dict[str, object]] = []
+    verified_target_idx: set[int] = set()
+    verified_neg_idx: set[int] = set()
+    funnel = {
+        "total_tracklets": len(tracklets),
+        "skipped_short_or_empty": 0,
+        "failed_torso_sim": 0,
+        "failed_shorts_sim": 0,
+        "failed_torso_luma": 0,
+        "failed_shorts_luma": 0,
+        "failed_other_torsos": 0,
+        "passed_to_dinov2": 0,
+    }
     for tr in tracklets:
         if len(tr.observations) < 3 or not tr.samples:
+            funnel["skipped_short_or_empty"] += 1
             continue
 
-        sample_crops = [s[1] for s in tr.samples]
-        sample_zones = np.stack([s[2] for s in tr.samples], axis=0)  # (K, 4, 28)
+        sample_crops = [decode_crop(s[1]) for s in tr.samples]
+        sample_zones = np.stack([s[2] for s in tr.samples], axis=0)
 
-        med_torso = float(np.median(sample_zones[:, 1, :] @ pos_torso_mean))
-        med_shorts = float(np.median(sample_zones[:, 2, :] @ pos_shorts_mean))
-        med_luma = float(np.median([_torso_median_luma(c) for c in sample_crops]))
+        # Match against the best enrolled click angle (handles sun + shade clicks cleanly).
+        med_torso = float(np.median((sample_zones[:, 1, :] @ enrolled.pos_zones[:, 1, :].T).max(axis=1)))
+        med_shorts = float(np.median((sample_zones[:, 2, :] @ enrolled.pos_zones[:, 2, :].T).max(axis=1)))
+        med_torso_luma = float(np.median([_torso_median_luma(c) for c in sample_crops]))
+        med_shorts_luma = float(np.median([_shorts_median_luma(c) for c in sample_crops]))
 
-        if med_torso < 0.72 or med_shorts < 0.55:
-            continue
-        if abs(med_luma - enrolled.pos_torso_luma) > 48.0:
-            continue
-        if len(other_torsos) > 0:
-            max_other_torso = float(np.median((sample_zones[:, 1, :] @ other_torsos.T).max(axis=1)))
-            if max_other_torso > med_torso + 0.03:
+        is_anchor = tr.track_id in anchor_track_ids
+        is_explicit_neg_track = tr.track_id in explicit_neg_track_ids
+        if not is_anchor and not is_explicit_neg_track:
+            if med_torso < 0.72:
+                funnel["failed_torso_sim"] += 1
                 continue
+            if med_shorts < 0.58:
+                funnel["failed_shorts_sim"] += 1
+                continue
+            if abs(med_torso_luma - enrolled.pos_torso_luma) > 48.0:
+                funnel["failed_torso_luma"] += 1
+                continue
+            if abs(med_shorts_luma - enrolled.pos_shorts_luma) > 52.0:
+                funnel["failed_shorts_luma"] += 1
+                continue
+            if len(other_torsos) > 0 and med_torso < 0.84:
+                max_other_torso = float(np.median((sample_zones[:, 1, :] @ other_torsos.T).max(axis=1)))
+                if max_other_torso > med_torso + 0.06:
+                    funnel["failed_other_torsos"] += 1
+                    continue
 
-        _, part_vecs = encoder.encode_parts(sample_crops)  # (K, 4, 384)
+        funnel["passed_to_dinov2"] += 1
+        _, part_vecs = encoder.encode_parts(sample_crops)
         tr_part_means = np.stack([_l2_mean(part_vecs[:, z, :]) for z in range(4)], axis=0)
         tr_zone_means = np.stack([_l2_mean(sample_zones[:, z, :]) for z in range(4)], axis=0)
+
+        if is_anchor:
+            verified_target_idx.add(len(candidates))
+        elif is_explicit_neg_track:
+            verified_neg_idx.add(len(candidates))
 
         candidates.append(
             {
                 "tracklet": tr,
                 "med_torso": med_torso,
-                "part_vecs": part_vecs,
-                "zone_vecs": sample_zones,
                 "tr_part_means": tr_part_means,
                 "tr_zone_means": tr_zone_means,
                 "rep_crop": sample_crops[len(sample_crops) // 2],
@@ -504,34 +685,34 @@ def score_and_select_target_tracklets(
 
     w = enrolled.part_weights
 
-    # Stage 2: Identify 100% ground-truth target tracklets directly from user enrollment clicks!
-    verified_target_idx: set[int] = set()
-    if timestamps and enroll_clicks:
-        ts_arr = np.array(timestamps, dtype=np.float64)
-        for click_t, click_box in enroll_clicks:
-            if len(ts_arr) == 0:
-                continue
-            nearest_f = int(np.argmin(np.abs(ts_arr - click_t)))
-            if abs(float(ts_arr[nearest_f]) - click_t) > 0.35:
-                continue
-            for ci, cand in enumerate(candidates):
-                tr: Tracklet = cand["tracklet"]  # type: ignore[assignment]
-                for fidx, pbox in tr.observations:
-                    if abs(fidx - nearest_f) <= 2 and box_iou((pbox.x1, pbox.y1, pbox.x2, pbox.y2), click_box) >= 0.45:
-                        verified_target_idx.add(ci)
-                        break
+    pos_parts_gallery: list[np.ndarray] = [enrolled.pos_parts[i] for i in range(len(enrolled.pos_parts))]
+    pos_zones_gallery: list[np.ndarray] = [enrolled.pos_zones[i] for i in range(len(enrolled.pos_zones))]
 
-    # Build pure lookalike gallery from enrollment lookalikes + tracklets co-occurring with verified target!
+    # Separate explicit "Not me" negatives (highest trust!) from auto-mined lookalikes,
+    # including full Pass-1 tracklet prototypes for any "Not me" click anchors.
+    explicit_la_list: list[np.ndarray] = [
+        enrolled.neg_parts[i] for i in enrolled.explicit_neg_indices
+    ]
     la_parts_gallery: list[np.ndarray] = (
         [enrolled.neg_parts[i] for i in enrolled.lookalike_indices] if enrolled.lookalike_indices else []
     )
     la_zones_gallery: list[np.ndarray] = (
         [enrolled.neg_zones[i] for i in enrolled.lookalike_indices] if enrolled.lookalike_indices else []
     )
-    pos_parts_gallery: list[np.ndarray] = [enrolled.pos_parts[i] for i in range(len(enrolled.pos_parts))]
-    pos_zones_gallery: list[np.ndarray] = [enrolled.pos_zones[i] for i in range(len(enrolled.pos_zones))]
 
     mined_la_ids: set[int] = set()
+    for ni in verified_neg_idx:
+        n_tr: Tracklet = candidates[ni]["tracklet"]  # type: ignore[assignment]
+        mined_la_ids.add(n_tr.track_id)
+        explicit_la_list.append(candidates[ni]["tr_part_means"])  # type: ignore[arg-type]
+        la_parts_gallery.append(candidates[ni]["tr_part_means"])  # type: ignore[arg-type]
+        la_zones_gallery.append(candidates[ni]["tr_zone_means"])  # type: ignore[arg-type]
+
+    explicit_la_parts = (
+        np.stack(explicit_la_list, axis=0)
+        if explicit_la_list
+        else np.zeros((0, 4, 384), dtype=np.float32)
+    )
     for vi in verified_target_idx:
         v_tr: Tracklet = candidates[vi]["tracklet"]  # type: ignore[assignment]
         pos_parts_gallery.append(candidates[vi]["tr_part_means"])  # type: ignore[arg-type]
@@ -540,109 +721,191 @@ def score_and_select_target_tracklets(
             if bj in verified_target_idx:
                 continue
             other_tr: Tracklet = cand_b["tracklet"]  # type: ignore[assignment]
-            if _frame_overlap(v_tr, other_tr) >= 3 and other_tr.track_id not in mined_la_ids:
+            if (
+                len(other_tr.observations) >= 8
+                and _distinct_cooccur_overlap(v_tr, other_tr) >= 5
+                and other_tr.track_id not in mined_la_ids
+            ):
                 mined_la_ids.add(other_tr.track_id)
                 la_parts_gallery.append(cand_b["tr_part_means"])  # type: ignore[arg-type]
                 la_zones_gallery.append(cand_b["tr_zone_means"])  # type: ignore[arg-type]
 
-    # Balanced prototype scoring: compare against MEAN centroid of positives vs MEAN centroid of
-    # lookalikes (blended 50/50 with max so both multi-angle coverage and robustness to outliers hold).
     pos_p_arr = np.stack(pos_parts_gallery, axis=0)
     pos_z_arr = np.stack(pos_zones_gallery, axis=0)
     pos_p_mean = np.stack([_l2_mean(pos_p_arr[:, z, :]) for z in range(4)], axis=0)
     pos_z_mean = np.stack([_l2_mean(pos_z_arr[:, z, :]) for z in range(4)], axis=0)
 
-    has_lookalikes = len(la_parts_gallery) > 0
-    if has_lookalikes:
-        la_p_arr = np.stack(la_parts_gallery, axis=0)
-        la_z_arr = np.stack(la_zones_gallery, axis=0)
-        la_p_mean = np.stack([_l2_mean(la_p_arr[:, z, :]) for z in range(4)], axis=0)
-        la_z_mean = np.stack([_l2_mean(la_z_arr[:, z, :]) for z in range(4)], axis=0)
-    else:
-        la_p_arr = np.zeros((0, 4, 384), dtype=np.float32)
-        la_z_arr = np.zeros((0, 4, 28), dtype=np.float32)
-        la_p_mean = np.zeros((4, 384), dtype=np.float32)
-        la_z_mean = np.zeros((4, 28), dtype=np.float32)
+    def _score_pass() -> tuple[list[TrackletDecision], list[tuple[int, Tracklet, TrackletDecision]]]:
+        has_la = len(la_parts_gallery) > 0
+        la_p_arr = np.stack(la_parts_gallery, axis=0) if has_la else np.zeros((0, 4, 384), dtype=np.float32)
+        la_z_arr = np.stack(la_zones_gallery, axis=0) if has_la else np.zeros((0, 4, 28), dtype=np.float32)
+
+        pass_decisions: list[TrackletDecision] = []
+        pass_accepted: list[tuple[int, Tracklet, TrackletDecision]] = []
+
+        for ci, cand in enumerate(candidates):
+            tr: Tracklet = cand["tracklet"]  # type: ignore[assignment]
+            med_torso: float = cand["med_torso"]  # type: ignore[assignment]
+            tr_pm: np.ndarray = cand["tr_part_means"]  # type: ignore[assignment]
+            tr_zm: np.ndarray = cand["tr_zone_means"]  # type: ignore[assignment]
+
+            # Positive similarity blends best matching enrolled angle (0.65) with target centroid (0.35).
+            pos_part_sims = _weighted_part_sim_matrix(tr_pm, pos_p_arr, w)
+            pos_zone_sims = _weighted_part_sim_matrix(tr_zm, pos_z_arr, w)
+            part_pos = 0.65 * float(pos_part_sims.max()) + 0.35 * float(
+                sum(w[z] * float(tr_pm[z] @ pos_p_mean[z]) for z in range(4))
+            )
+            zone_pos = 0.65 * float(pos_zone_sims.max()) + 0.35 * float(
+                sum(w[z] * float(tr_zm[z] @ pos_z_mean[z]) for z in range(4))
+            )
+
+            # Negative similarity uses the CLOSEST individual lookalike prototype (never averaged across
+            # different people!).
+            if has_la:
+                la_part_sims = _weighted_part_sim_matrix(tr_pm, la_p_arr, w)
+                la_zone_sims = _weighted_part_sim_matrix(tr_zm, la_z_arr, w)
+                part_la = float(la_part_sims.max())
+                zone_la = float(la_zone_sims.max())
+                # Head-zone DINOv2 identity check (head/hair/skin separates bald vs. dreadlocks cleanly).
+                head_pos = float((pos_p_arr[:, 0, :] @ tr_pm[0]).max())
+                head_la = float((la_p_arr[:, 0, :] @ tr_pm[0]).max())
+                head_margin = head_pos - head_la
+            else:
+                part_la, zone_la, head_margin = 0.0, 0.0, 0.1
+
+            # Explicit "Not me" veto: if closer to a user-marked "Not me" click than to target -> reject!
+            explicit_veto = False
+            if len(explicit_la_parts) > 0:
+                max_exp_sim = float(_weighted_part_sim_matrix(tr_pm, explicit_la_parts, w).max())
+                exp_head_sim = float((explicit_la_parts[:, 0, :] @ tr_pm[0]).max())
+                pos_head_sim = float((pos_p_arr[:, 0, :] @ tr_pm[0]).max())
+                if max_exp_sim > float(pos_part_sims.max()) + 0.005 or (exp_head_sim > pos_head_sim + 0.03):
+                    explicit_veto = True
+
+            track_margin = 0.60 * (part_pos - part_la) + 0.40 * (zone_pos - zone_la)
+
+            if ci in verified_target_idx:
+                accepted = True
+                reason = "TARGET_VERIFIED"
+            elif tr.track_id in mined_la_ids:
+                accepted = False
+                reason = "REJECT_COOCCUR_LOOKALIKE"
+            elif explicit_veto:
+                accepted = False
+                reason = "REJECT_EXPLICIT_NOT_ME"
+            elif has_la:
+                accepted = (
+                    (part_pos >= 0.78)
+                    and (track_margin >= 0.015)
+                    and (head_margin >= -0.02)
+                    and ((zone_pos - zone_la) >= -0.01)
+                )
+                reason = (
+                    "TARGET"
+                    if accepted
+                    else ("REJECT_HEAD_MISMATCH" if head_margin < -0.02 else "REJECT_LOOKALIKE")
+                )
+            else:
+                accepted = (part_pos >= 0.68) and (zone_pos >= 0.70)
+                reason = "TARGET" if accepted else "REJECT_LOW_CONF"
+
+            dec = TrackletDecision(
+                track_id=tr.track_id,
+                n_frames=len(tr.observations),
+                start_frame=tr.observations[0][0],
+                end_frame=tr.observations[-1][0],
+                torso_pos=round(med_torso, 3),
+                part_pos=round(part_pos, 3),
+                lookalike_sim=round(part_la, 3),
+                zone_pos=round(zone_pos, 3),
+                zone_neg=round(zone_la, 3),
+                track_margin=round(track_margin, 3),
+                accepted=accepted,
+                reason=reason,
+                segment_id=segment_id,
+                rep_crop=cand["rep_crop"],  # type: ignore[arg-type]
+            )
+            pass_decisions.append(dec)
+            if accepted:
+                pass_accepted.append((ci, tr, dec))
+
+        return pass_decisions, pass_accepted
+
+    # Stage 3: Single-pass scoring using verified click anchors + initial & click-co-occurring negatives.
+    # Never mine negatives from unverified tracklets, as a high-scoring same-kit lookalike could
+    # self-poison the negative gallery and suppress the true target.
+    decisions, accepted_with_idx = _score_pass()
 
     print(
-        f"Verified click anchors: {len(verified_target_idx)} target tracklets | "
-        f"Co-occurrence lookalikes harvested: {len(mined_la_ids)} pure tracklets."
+        f"[{segment_id}] Funnel: total={funnel['total_tracklets']} "
+        f"short={funnel['skipped_short_or_empty']} torso_sim={funnel['failed_torso_sim']} "
+        f"shorts_sim={funnel['failed_shorts_sim']} torso_luma={funnel['failed_torso_luma']} "
+        f"shorts_luma={funnel['failed_shorts_luma']} other_kit={funnel['failed_other_torsos']} "
+        f"-> dinov2={funnel['passed_to_dinov2']} -> accepted={len(accepted_with_idx)} "
+        f"rejected={len(decisions) - len(accepted_with_idx)}"
+    )
+    print(
+        f"[{segment_id}] Verified click anchors: {len(verified_target_idx)} (ids={sorted(anchor_track_ids)}) | "
+        f"Lookalike prototypes: {len(la_parts_gallery)} ({len(explicit_la_parts)} explicit 'Not me' "
+        f"ids={sorted(explicit_neg_track_ids)}, {len(mined_la_ids)} co-occur)"
     )
 
-    # Stage 3: Score every kit-matched tracklet cleanly!
-    decisions: list[TrackletDecision] = []
-    accepted_tracks: list[tuple[Tracklet, TrackletDecision]] = []
+    if debug_stats is not None:
+        def _dec_row(d: TrackletDecision) -> dict[str, object]:
+            start_s = round(timestamps[d.start_frame], 2) if timestamps and 0 <= d.start_frame < len(timestamps) else None
+            end_s = round(timestamps[d.end_frame], 2) if timestamps and 0 <= d.end_frame < len(timestamps) else None
+            return {
+                "track_id": d.track_id,
+                "n_frames": d.n_frames,
+                "start_sec": start_s,
+                "end_sec": end_s,
+                "torso_pos": d.torso_pos,
+                "part_pos": d.part_pos,
+                "lookalike_sim": d.lookalike_sim,
+                "zone_pos": d.zone_pos,
+                "zone_neg": d.zone_neg,
+                "track_margin": d.track_margin,
+                "accepted": d.accepted,
+                "reason": d.reason,
+            }
 
-    for ci, cand in enumerate(candidates):
-        tr: Tracklet = cand["tracklet"]  # type: ignore[assignment]
-        med_torso: float = cand["med_torso"]  # type: ignore[assignment]
-        tr_pm: np.ndarray = cand["tr_part_means"]  # type: ignore[assignment]
-        tr_zm: np.ndarray = cand["tr_zone_means"]  # type: ignore[assignment]
+        reason_counts: dict[str, int] = {}
+        for d in decisions:
+            reason_counts[d.reason] = reason_counts.get(d.reason, 0) + 1
 
-        part_pos = float(
-            sum(
-                w[z] * (0.5 * float(tr_pm[z] @ pos_p_mean[z]) + 0.5 * float((pos_p_arr[:, z, :] @ tr_pm[z]).max()))
-                for z in range(4)
-            )
+        acc_sorted = sorted((d for d in decisions if d.accepted), key=lambda d: -d.track_margin)
+        rej_sorted = sorted((d for d in decisions if not d.accepted), key=lambda d: -d.track_margin)
+
+        debug_stats.update(
+            {
+                "segment_id": segment_id,
+                "funnel": {
+                    **funnel,
+                    "accepted": len(acc_sorted),
+                    "rejected": len(rej_sorted),
+                },
+                "reason_counts": reason_counts,
+                "enrolled": {
+                    "pos_clicks_count": int(len(enrolled.pos_parts)),
+                    "auto_neg_count": int(len(enrolled.neg_parts) - len(enrolled.explicit_neg_indices)),
+                    "explicit_not_me_count": int(len(enrolled.explicit_neg_indices)),
+                    "lookalike_count": int(len(enrolled.lookalike_indices)),
+                    "pos_torso_luma": round(float(enrolled.pos_torso_luma), 1),
+                    "pos_shorts_luma": round(float(enrolled.pos_shorts_luma), 1),
+                    "part_weights": {
+                        name: round(float(val), 3) for name, val in zip(ZONE_NAMES, enrolled.part_weights)
+                    },
+                },
+                "verified_anchor_track_ids": sorted(anchor_track_ids),
+                "explicit_neg_track_ids": sorted(explicit_neg_track_ids),
+                "cooccur_mined_track_ids": sorted(mined_la_ids),
+                "top_accepted": [_dec_row(d) for d in acc_sorted[:30]],
+                "top_rejected": [_dec_row(d) for d in rej_sorted[:30]],
+            }
         )
-        zone_pos = float(
-            sum(
-                w[z] * (0.5 * float(tr_zm[z] @ pos_z_mean[z]) + 0.5 * float((pos_z_arr[:, z, :] @ tr_zm[z]).max()))
-                for z in range(4)
-            )
-        )
 
-        if has_lookalikes:
-            part_la = float(
-                sum(
-                    w[z] * (0.5 * float(tr_pm[z] @ la_p_mean[z]) + 0.5 * float((la_p_arr[:, z, :] @ tr_pm[z]).max()))
-                    for z in range(4)
-                )
-            )
-            zone_la = float(
-                sum(
-                    w[z] * (0.5 * float(tr_zm[z] @ la_z_mean[z]) + 0.5 * float((la_z_arr[:, z, :] @ tr_zm[z]).max()))
-                    for z in range(4)
-                )
-            )
-        else:
-            part_la, zone_la = 0.0, 0.0
+    accepted_tracks = [(tr, dec) for _, tr, dec in accepted_with_idx]
 
-        track_margin = 0.55 * (part_pos - part_la) + 0.45 * (zone_pos - zone_la)
-
-        if ci in verified_target_idx:
-            accepted = True
-            reason = "TARGET_VERIFIED"
-        elif tr.track_id in mined_la_ids:
-            accepted = False
-            reason = "REJECT_COOCCUR_LOOKALIKE"
-        elif has_lookalikes:
-            accepted = (part_pos >= 0.75) and (track_margin >= 0.02) and ((zone_pos - zone_la) >= 0.005)
-            reason = "TARGET" if accepted else ("REJECT_LOOKALIKE" if track_margin < 0.02 else "REJECT_LOW_CONF")
-        else:
-            accepted = (part_pos >= 0.65) and (zone_pos >= 0.68)
-            reason = "TARGET" if accepted else "REJECT_LOW_CONF"
-
-        dec = TrackletDecision(
-            track_id=tr.track_id,
-            n_frames=len(tr.observations),
-            start_frame=tr.observations[0][0],
-            end_frame=tr.observations[-1][0],
-            torso_pos=round(med_torso, 3),
-            part_pos=round(part_pos, 3),
-            lookalike_sim=round(part_la, 3),
-            zone_pos=round(zone_pos, 3),
-            zone_neg=round(zone_la, 3),
-            track_margin=round(track_margin, 3),
-            accepted=accepted,
-            reason=reason,
-            rep_crop=cand["rep_crop"],  # type: ignore[arg-type]
-        )
-        decisions.append(dec)
-        if accepted:
-            accepted_tracks.append((tr, dec))
-
-    # Build per-frame target boxes with mutual temporal exclusion (higher track_margin wins overlaps).
     target_boxes: list[PersonBox | None] = [None] * total_frames
     target_scores: list[float] = [0.0] * total_frames
     best_margin_per_frame = np.full(total_frames, -1e9, dtype=np.float32)
@@ -655,3 +918,20 @@ def score_and_select_target_tracklets(
                 target_scores[fidx] = dec.part_pos
 
     return target_boxes, target_scores, decisions
+
+
+def stitch_segment_tracks(
+    total_frames: int,
+    segment_outputs: list[tuple[list[PersonBox | None], list[float]]],
+) -> tuple[list[PersonBox | None], list[float]]:
+    """Combine per-kit-segment target tracks into a single match-wide timeline."""
+    merged_boxes: list[PersonBox | None] = [None] * total_frames
+    merged_scores: list[float] = [0.0] * total_frames
+
+    for seg_boxes, seg_scores in segment_outputs:
+        for i in range(min(total_frames, len(seg_boxes))):
+            if seg_boxes[i] is not None and seg_scores[i] >= merged_scores[i]:
+                merged_boxes[i] = seg_boxes[i]
+                merged_scores[i] = seg_scores[i]
+
+    return merged_boxes, merged_scores

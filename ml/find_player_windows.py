@@ -38,12 +38,17 @@ from reid import (
     ZONE_NAMES,
     DinoV2ReIDEncoder,
     EnrolledTarget,
+    KitSegment,
     PersonBox,
     TrackletDecision,
     TrackletLinker,
+    _torso_median_luma,
     box_iou,
     build_enrolled_target,
+    extract_zone_colors,
     score_and_select_target_tracklets,
+    slice_tracklets_to_time_range,
+    stitch_segment_tracks,
 )
 
 PERSON_CLASS_ID = 0
@@ -61,6 +66,7 @@ class HighlightWindow:
     involvement_frames: int
     min_ball_dist_norm: float
     avg_target_score: float
+    segment_id: str = "default"
     clip_path: str | None = None
 
 
@@ -90,7 +96,7 @@ def enroll_target_from_clicks(
             container.seek(int(ts * av.time_base), any_frame=False, backward=True)
             for frame in container.decode(stream):
                 pts_sec = float(frame.pts * stream.time_base) if frame.pts is not None else ts
-                if pts_sec < ts:
+                if pts_sec < ts - 0.015:
                     continue
                 bgr = frame.to_ndarray(format="bgr24")
                 h, w = bgr.shape[:2]
@@ -114,7 +120,7 @@ def enroll_target_from_clicks(
             container.seek(int(ts * av.time_base), any_frame=False, backward=True)
             for frame in container.decode(stream):
                 pts_sec = float(frame.pts * stream.time_base) if frame.pts is not None else ts
-                if pts_sec < ts:
+                if pts_sec < ts - 0.015:
                     continue
                 bgr = frame.to_ndarray(format="bgr24")
                 h, w = bgr.shape[:2]
@@ -152,13 +158,14 @@ def extract_involvement_windows(
     target_scores: list[float],
     tracked_balls: list[tuple[float, float, float, bool] | None],
     all_persons_per_frame: list[list[PersonBox]] | None = None,
+    segment_ids_per_frame: list[str] | None = None,
     proximity_ratio: float = 0.65,
     min_burst_frames: int = 3,
     merge_gap_sec: float = 8.0,
     window_sec: float = 15.0,
     video_duration_sec: float = 3600.0,
 ) -> tuple[list[HighlightWindow], list[int]]:
-    """Group frames where target is on/challenging the ball in ground-plane depth into 15s windows."""
+    """Group frames where target is cleanly on/challenging the ball in ground-plane depth into 15s windows."""
     n = len(timestamps)
     involved_indices: list[int] = []
     frame_dists: dict[int, float] = {}
@@ -173,16 +180,25 @@ def extract_involvement_windows(
         if dist_norm > proximity_ratio:
             continue
 
-        # Closest-player possession gate: target must be among the 2 closest players to the ball
-        # (supports 1v1 tackles & dribbles while rejecting bystanders watching nearby).
+        # Closest-player possession + crossing-occlusion guard:
+        # 1. Target must be among the 2 closest players to the ball on the ground plane.
+        # 2. If another player heavily overlaps target (crossing occlusion IoU >= 0.35) AND is
+        #    closer to the ball, skip this frame so crossing lookalikes don't trigger false clips.
         if all_persons_per_frame is not None and i < len(all_persons_per_frame):
-            other_dists = sorted(
-                ground_plane_foot_dist(bx, by, other)
-                for other in all_persons_per_frame[i]
-                if box_iou((pbox.x1, pbox.y1, pbox.x2, pbox.y2), (other.x1, other.y1, other.x2, other.y2)) < 0.5
-            )
-            # Reject if 2+ other players are clearly closer to the ball on the ground plane, OR if
-            # another player is literally right on the ball (<0.18) while target is >0.40 away.
+            other_dists: list[float] = []
+            crossing_occluded = False
+            for other in all_persons_per_frame[i]:
+                ov = box_iou((pbox.x1, pbox.y1, pbox.x2, pbox.y2), (other.x1, other.y1, other.x2, other.y2))
+                if ov >= 0.70:
+                    continue
+                od = ground_plane_foot_dist(bx, by, other)
+                other_dists.append(od)
+                if ov >= 0.35 and od < dist_norm - 0.04:
+                    crossing_occluded = True
+                    break
+            if crossing_occluded:
+                continue
+            other_dists.sort()
             if len(other_dists) >= 2 and other_dists[1] < dist_norm - 0.05:
                 continue
             if other_dists and other_dists[0] < 0.18 and dist_norm > 0.40:
@@ -213,6 +229,7 @@ def extract_involvement_windows(
         start_t = max(0.0, peak_t - half_before)
         end_t = min(video_duration_sec, start_t + window_sec)
         start_t = max(0.0, end_t - window_sec)
+        seg_id = segment_ids_per_frame[peak_idx] if (segment_ids_per_frame and peak_idx < len(segment_ids_per_frame)) else "default"
 
         windows.append(
             HighlightWindow(
@@ -225,11 +242,76 @@ def extract_involvement_windows(
                 involvement_frames=len(cluster),
                 min_ball_dist_norm=round(frame_dists[peak_idx], 3),
                 avg_target_score=round(float(np.mean([target_scores[i] for i in cluster])), 3),
+                segment_id=seg_id,
             )
         )
         peak_indices.append(peak_idx)
 
     return windows, peak_indices
+
+
+def filter_drifted_window_peaks(
+    video_path: Path,
+    windows: list[HighlightWindow],
+    peak_indices: list[int],
+    timestamps: list[float],
+    target_boxes: list[PersonBox | None],
+    enrolled_by_seg: dict[str, EnrolledTarget],
+) -> tuple[list[HighlightWindow], list[int]]:
+    """Verify the actual pixels at each window's peak frame match the enrolled kit.
+
+    Catches Pass-1 tracklet drift where an accepted target tracklet temporarily hopped onto a
+    crossing neon-bib or different-kit player right at the moment the ball was nearby.
+    """
+    if not windows:
+        return [], []
+
+    kept_windows: list[HighlightWindow] = []
+    kept_peaks: list[int] = []
+
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        stream.codec_context.thread_type = "AUTO"
+        for win, pidx in zip(windows, peak_indices):
+            pbox = target_boxes[pidx]
+            enr = enrolled_by_seg.get(win.segment_id)
+            if pbox is None or enr is None:
+                continue
+
+            ts = timestamps[pidx]
+            container.seek(int(max(0.0, ts - 0.1) * av.time_base), any_frame=False, backward=True)
+            verified = True
+            for frame in container.decode(stream):
+                pts = float(frame.pts * stream.time_base) if frame.pts is not None else ts
+                # Match within half a 30fps frame so fast camera pans don't shift pbox onto the background.
+                if pts < ts - 0.015:
+                    continue
+                bgr = frame.to_ndarray(format="bgr24")
+                h, w = bgr.shape[:2]
+                crop = bgr[max(0, pbox.y1) : min(h, pbox.y2), max(0, pbox.x1) : min(w, pbox.x2)]
+                if crop.size == 0:
+                    verified = False
+                    break
+                zones = extract_zone_colors(crop)
+                torso_luma = _torso_median_luma(crop)
+                torso_sim = float((enr.pos_zones[:, 1, :] @ zones[1]).max())
+                luma_diff = abs(torso_luma - enr.pos_torso_luma)
+                # Drop clear kit-color drift outright, or borderline torso matches with a large brightness jump
+                # (e.g. dark kit drifting onto a neon bib), without rejecting sunlit crops of the real player.
+                if torso_sim < 0.70 or (torso_sim < 0.78 and luma_diff > 65.0):
+                    print(
+                        f"  [crossing-drift guard] Dropped window {win.start_mmss}-{win.end_mmss} "
+                        f"(peak torso_sim={torso_sim:.2f}, luma={torso_luma:.0f} vs target {enr.pos_torso_luma:.0f})"
+                    )
+                    verified = False
+                break
+
+            if verified:
+                win.index = len(kept_windows) + 1
+                kept_windows.append(win)
+                kept_peaks.append(pidx)
+
+    return kept_windows, kept_peaks
 
 
 def render_lookalike_audit(decisions: list[TrackletDecision], out_path: Path) -> None:
@@ -298,7 +380,7 @@ def render_contact_sheet(
             container.seek(int(ts * av.time_base), any_frame=False, backward=True)
             for frame in container.decode(stream):
                 pts = float(frame.pts * stream.time_base) if frame.pts is not None else ts
-                if pts < ts - 0.05:
+                if pts < ts - 0.015:
                     continue
                 vis = frame.to_ndarray(format="bgr24")
                 pbox = target_boxes[pidx]
@@ -319,12 +401,13 @@ def render_contact_sheet(
                     cv2.circle(vis, (int(ball[0]), int(ball[1])), max(18, int(ball[2] * 1.8)), (0, 255, 80), 4)
                 small = cv2.resize(vis, (tile_w, tile_h))
                 cv2.rectangle(small, (0, 0), (tile_w, 38), (15, 15, 15), -1)
+                seg_tag = f" [{win.segment_id}]" if win.segment_id not in ("full_match", "default") else ""
                 cv2.putText(
                     small,
-                    f"#{win.index} [{win.start_mmss}-{win.end_mmss}] peak={fmt_mmss(win.peak_sec)} hits={win.involvement_frames} d={win.min_ball_dist_norm:.2f}",
+                    f"#{win.index} [{win.start_mmss}-{win.end_mmss}]{seg_tag} hits={win.involvement_frames} d={win.min_ball_dist_norm:.2f}",
                     (10, 26),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.58,
+                    0.55,
                     (255, 255, 255),
                     2,
                     cv2.LINE_AA,
@@ -469,6 +552,12 @@ def main() -> None:
         default=[],
         help="Optional explicit 'Not me' lookalike click as 'ts:x1,y1,x2,y2' (repeatable).",
     )
+    parser.add_argument(
+        "--segments-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file defining 1+ time-bounded KitSegments for mid-match kit/bib swaps.",
+    )
     args = parser.parse_args()
 
     def _parse_clicks(raw_list: list[str]) -> list[tuple[float, tuple[int, int, int, int]]]:
@@ -479,21 +568,60 @@ def main() -> None:
             parsed.append((float(ts_s), (x1, y1, x2, y2)))
         return parsed
 
-    if args.click:
-        enroll_clicks = _parse_clicks(args.click)
-    else:
-        enroll_clicks = [
-            (308.0, (323, 436, 367, 598)),
-            (313.3, (755, 293, 910, 708)),
-            (322.0, (637, 348, 730, 585)),
-        ]
-    not_me_clicks = _parse_clicks(args.not_me)
+    def _load_segments(path: Path) -> list[KitSegment]:
+        raw_segs = json.loads(path.read_text())
+        out: list[KitSegment] = []
+        for i, item in enumerate(raw_segs):
+            pos = [(float(ts), tuple(int(v) for v in box)) for ts, box in item["positive_clicks"]]
+            neg = [(float(ts), tuple(int(v) for v in box)) for ts, box in item.get("negative_clicks", [])]
+            out.append(
+                KitSegment(
+                    segment_id=str(item.get("segment_id", f"seg_{i+1}")),
+                    start_sec=float(item.get("start_sec", 0.0)),
+                    end_sec=float(item.get("end_sec", 1e9)),
+                    positive_clicks=pos,  # type: ignore[arg-type]
+                    negative_clicks=neg,  # type: ignore[arg-type]
+                )
+            )
+        return out
 
     detector = YOLO(str(args.model))
     encoder = DinoV2ReIDEncoder(device=args.device)
-    enrolled = enroll_target_from_clicks(
-        args.video, detector, encoder, enroll_clicks, args.imgsz, args.device, not_me_clicks=not_me_clicks
-    )
+
+    if args.segments_json is not None:
+        kit_segments = _load_segments(args.segments_json)
+    else:
+        if args.click:
+            enroll_clicks = _parse_clicks(args.click)
+        else:
+            enroll_clicks = [
+                (308.0, (323, 436, 367, 598)),
+                (313.3, (755, 293, 910, 708)),
+                (322.0, (637, 348, 730, 585)),
+            ]
+        not_me_clicks = _parse_clicks(args.not_me)
+        kit_segments = [
+            KitSegment(
+                segment_id="full_match",
+                start_sec=0.0,
+                end_sec=1e9,
+                positive_clicks=enroll_clicks,
+                negative_clicks=not_me_clicks,
+            )
+        ]
+
+    enrolled_per_segment: list[tuple[KitSegment, EnrolledTarget]] = []
+    for seg in kit_segments:
+        enrolled = enroll_target_from_clicks(
+            args.video,
+            detector,
+            encoder,
+            seg.positive_clicks,
+            args.imgsz,
+            args.device,
+            not_me_clicks=seg.negative_clicks,
+        )
+        enrolled_per_segment.append((seg, enrolled))
 
     t_pass1 = time.perf_counter()
     if args.cache.exists():
@@ -549,7 +677,7 @@ def main() -> None:
                         x1, y1, x2, y2 = (int(v) for v in xyxy[i])
                         x1, y1 = max(0, x1), max(0, y1)
                         x2, y2 = min(frame_w, x2), min(frame_h, y2)
-                        if (y2 - y1) < 75 or (x2 - x1) < 18:
+                        if (y2 - y1) < 55 or (x2 - x1) < 16:
                             continue
                         persons.append(PersonBox(x1, y1, x2, y2, float(confs[i])))
 
@@ -614,14 +742,34 @@ def main() -> None:
             )
 
     t_pass2 = time.perf_counter()
-    target_boxes, target_scores, decisions = score_and_select_target_tracklets(
-        tracklets=tracklets,
-        enrolled=enrolled,
-        encoder=encoder,
-        total_frames=len(timestamps),
-        timestamps=timestamps,
-        enroll_clicks=enroll_clicks,
-    )
+    total_frames = len(timestamps)
+    segment_outputs: list[tuple[list[PersonBox | None], list[float]]] = []
+    segment_ids_per_frame: list[str] = ["default"] * total_frames
+    decisions: list[TrackletDecision] = []
+
+    for seg, enrolled in enrolled_per_segment:
+        seg_tracklets = (
+            slice_tracklets_to_time_range(tracklets, timestamps, seg.start_sec, seg.end_sec)
+            if len(enrolled_per_segment) > 1 or seg.start_sec > 0.0 or seg.end_sec < video_duration_sec
+            else tracklets
+        )
+        seg_boxes, seg_scores, seg_decs = score_and_select_target_tracklets(
+            tracklets=seg_tracklets,
+            enrolled=enrolled,
+            encoder=encoder,
+            total_frames=total_frames,
+            timestamps=timestamps,
+            enroll_clicks=seg.positive_clicks,
+            segment_id=seg.segment_id,
+            not_me_clicks=seg.negative_clicks,
+        )
+        segment_outputs.append((seg_boxes, seg_scores))
+        decisions.extend(seg_decs)
+        for i, b in enumerate(seg_boxes):
+            if b is not None:
+                segment_ids_per_frame[i] = seg.segment_id
+
+    target_boxes, target_scores = stitch_segment_tracks(total_frames, segment_outputs)
     tracked_balls = track_and_interpolate_ball(per_frame_balls, frame_w=frame_w, max_gap_frames=5)
     pass2_sec = time.perf_counter() - t_pass2
 
@@ -638,11 +786,16 @@ def main() -> None:
         target_scores=target_scores,
         tracked_balls=tracked_balls,
         all_persons_per_frame=all_persons_per_frame,
+        segment_ids_per_frame=segment_ids_per_frame,
         proximity_ratio=0.65,
         min_burst_frames=3,
         merge_gap_sec=8.0,
         window_sec=15.0,
         video_duration_sec=video_duration_sec,
+    )
+    enrolled_by_seg = {seg.segment_id: enr for seg, enr in enrolled_per_segment}
+    windows, peak_indices = filter_drifted_window_peaks(
+        args.video, windows, peak_indices, timestamps, target_boxes, enrolled_by_seg
     )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -682,10 +835,18 @@ def main() -> None:
         },
         "tracklet_audit": {
             "total_tracklets_built": len(tracklets),
+            "segments": [
+                {
+                    "segment_id": seg.segment_id,
+                    "start_sec": seg.start_sec,
+                    "end_sec": min(seg.end_sec, round(video_duration_sec, 1)),
+                    "part_weights": {name: round(float(w), 3) for name, w in zip(ZONE_NAMES, enr.part_weights)},
+                }
+                for seg, enr in enrolled_per_segment
+            ],
             "passed_torso_gate": len(decisions),
             "accepted_target_tracklets": len(accepted_decs),
             "rejected_lookalike_tracklets": len(rejected_decs),
-            "part_weights": {name: round(float(w), 3) for name, w in zip(ZONE_NAMES, enrolled.part_weights)},
             "audit_image": str(audit_path),
         },
         "tracking_coverage": {
